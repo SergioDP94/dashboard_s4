@@ -2,24 +2,25 @@ import streamlit as st
 import pandas as pd
 from io import BytesIO
 from datetime import date
+from urllib.parse import quote_plus
 from sqlalchemy import (
     create_engine, Column, Integer, String, Float, Date,
-    ForeignKey, UniqueConstraint, event
+    ForeignKey, UniqueConstraint
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-# 1. Configuración de página y conexión a SQLite
+# 1. Configuración de página y conexión a PostgreSQL (Supabase)
 st.set_page_config(page_title="Gestión de Tienda", layout="wide")
 
-DATABASE_URL = "sqlite:///tienda.db"
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
-Base = declarative_base()
+@st.cache_resource
+def obtener_engine():
+    # Lee la URI desde Streamlit Secrets (para producción en Streamlit Cloud)
+    # o usa el fallback de variables locales si existe secrets.toml
+    db_url = st.secrets["DATABASE_URL"]
+    return create_engine(db_url, pool_pre_ping=True)
 
-@event.listens_for(engine, "connect")
-def activar_foreign_keys(dbapi_connection, connection_record):
-    cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.close()
+engine = obtener_engine()
+Base = declarative_base()
 
 # 2. Definición de modelos ORM (misma estructura de 4 tablas)
 class Producto(Base):
@@ -53,16 +54,18 @@ class DetallePedido(Base):
         UniqueConstraint("id_pedido", "id_producto", name="uq_pedido_producto"),
     )
 
+# Crear tablas si no existen
 Base.metadata.create_all(engine)
 Session = sessionmaker(bind=engine)
 
 # 3. Funciones de consulta y exportación
+@st.cache_data(ttl=60)
 def cargar_datos():
-    df_prod = pd.read_sql("SELECT * FROM productos", engine)
-    df_cli = pd.read_sql("SELECT * FROM clientes", engine)
-    df_ped = pd.read_sql("SELECT * FROM pedidos", engine)
-    df_det = pd.read_sql("SELECT * FROM detalle_pedido", engine)
-    
+    df_prod = pd.read_sql("SELECT * FROM productos ORDER BY id_producto", engine)
+    df_cli = pd.read_sql("SELECT * FROM clientes ORDER BY id_cliente", engine)
+    df_ped = pd.read_sql("SELECT * FROM pedidos ORDER BY id_pedido", engine)
+    df_det = pd.read_sql("SELECT * FROM detalle_pedido ORDER BY id_detalle", engine)
+
     if not df_ped.empty:
         df_ped["fecha"] = pd.to_datetime(df_ped["fecha"]).dt.date
     return df_prod, df_cli, df_ped, df_det
@@ -76,11 +79,11 @@ def generar_excel_pedido(id_pedido_sel, df_ped, df_det, df_cli, df_prod):
     )
     det["subtotal"] = (det["cantidad"] * det["precio_unitario"]).round(2)
     det_export = det[["id_producto", "producto", "cantidad", "precio_unitario", "subtotal"]]
-    
+
     cab_export = cab[["id_pedido", "fecha", "id_cliente", "cliente", "ciudad", "correo"]].copy()
     cab_export["moneda"] = "PEN"
     cab_export["total_pedido"] = round(det_export["subtotal"].sum(), 2)
-    
+
     salida = BytesIO()
     with pd.ExcelWriter(salida, engine="openpyxl", datetime_format="DD/MM/YYYY") as writer:
         cab_export.to_excel(writer, sheet_name="datos_generales", index=False)
@@ -107,7 +110,6 @@ with tab_dashboard:
     if df_pedidos.empty or df_detalle.empty:
         st.info("Aún no hay pedidos registrados en la base de datos.")
     else:
-        # Unir las 4 tablas para el análisis
         df_completo = (
             df_detalle
             .merge(df_pedidos, on="id_pedido", how="left")
@@ -116,10 +118,9 @@ with tab_dashboard:
         )
         df_completo["subtotal"] = (df_completo["cantidad"] * df_completo["precio_unitario"]).round(2)
 
-        # Barra de filtros
         st.subheader("Filtros de Consulta")
         col_f1, col_f2, col_f3 = st.columns(3)
-        
+
         with col_f1:
             categorias_disp = sorted(df_completo["categoria"].dropna().unique())
             cat_sel = st.multiselect("Categoría", categorias_disp, default=categorias_disp)
@@ -130,7 +131,6 @@ with tab_dashboard:
             fecha_min, fecha_max = df_completo["fecha"].min(), df_completo["fecha"].max()
             rango_fechas = st.date_input("Rango de fechas", value=(fecha_min, fecha_max))
 
-        # Aplicar filtros
         df_filtrado = df_completo[
             (df_completo["categoria"].isin(cat_sel)) &
             (df_completo["cliente"].isin(cli_sel))
@@ -143,7 +143,6 @@ with tab_dashboard:
 
         st.divider()
 
-        # Indicadores (KPIs)
         kpi1, kpi2, kpi3, kpi4 = st.columns(4)
         kpi1.metric("Importe Total", f"S/ {df_filtrado['subtotal'].sum():,.2f}")
         kpi2.metric("Pedidos Únicos", df_filtrado["id_pedido"].nunique())
@@ -152,7 +151,6 @@ with tab_dashboard:
 
         st.divider()
 
-        # Gráficos y tablas resumen
         c_izq, c_der = st.columns([1, 1.3])
         with c_izq:
             st.markdown("**Importe por Categoría (PEN)**")
@@ -181,7 +179,6 @@ with tab_nuevo_pedido:
     if df_clientes.empty or df_productos.empty:
         st.warning("Debes tener al menos un cliente y un producto registrados.")
     else:
-        # Estado temporal en sesión para los ítems del carrito
         if "carrito_pedido" not in st.session_state:
             st.session_state.carrito_pedido = []
 
@@ -201,7 +198,7 @@ with tab_nuevo_pedido:
 
         st.markdown("**Agregar productos al pedido**")
         col_p1, col_p2, col_p3 = st.columns([2, 1, 1])
-        
+
         opciones_prod = dict(zip(
             df_productos["id_producto"],
             df_productos["producto"] + " (S/ " + df_productos["precio_actual"].map("{:.2f}".format) + ")"
@@ -219,7 +216,6 @@ with tab_nuevo_pedido:
             st.write("")
             if st.button("Añadir línea", use_container_width=True):
                 prod_info = df_productos[df_productos["id_producto"] == id_prod_sel].iloc[0]
-                # Evitar duplicar el mismo producto en el pedido (suma cantidad si ya existe)
                 existente = next((item for item in st.session_state.carrito_pedido if item["id_producto"] == id_prod_sel), None)
                 if existente:
                     existente["cantidad"] += int(cantidad_sel)
@@ -233,7 +229,6 @@ with tab_nuevo_pedido:
                         "subtotal": round(int(cantidad_sel) * float(prod_info["precio_actual"]), 2)
                     })
 
-        # Mostrar detalle actual en preparación
         if st.session_state.carrito_pedido:
             df_carrito = pd.DataFrame(st.session_state.carrito_pedido)
             st.dataframe(df_carrito, use_container_width=True, hide_index=True)
@@ -247,7 +242,7 @@ with tab_nuevo_pedido:
                     try:
                         nuevo_ped = Pedido(fecha=fecha_pedido, id_cliente=int(id_cliente_sel))
                         session.add(nuevo_ped)
-                        session.flush()  # Obtiene el id_pedido autogenerado antes del commit
+                        session.flush()
 
                         for item in st.session_state.carrito_pedido:
                             linea = DetallePedido(
@@ -260,6 +255,7 @@ with tab_nuevo_pedido:
 
                         session.commit()
                         st.session_state.carrito_pedido = []
+                        st.cache_data.clear()
                         st.success(f"Pedido #{nuevo_ped.id_pedido} registrado correctamente.")
                         st.rerun()
                     except Exception as e:
@@ -278,7 +274,6 @@ with tab_nuevo_pedido:
 with tab_maestros:
     col_prod, col_cli = st.columns(2)
 
-    # Formulario Productos
     with col_prod:
         st.subheader("Nuevo Producto")
         with st.form("form_producto", clear_on_submit=True):
@@ -300,6 +295,7 @@ with tab_maestros:
                         )
                         session.add(nuevo)
                         session.commit()
+                        st.cache_data.clear()
                         st.success(f"Producto '{nombre_prod}' agregado.")
                         st.rerun()
                     except Exception as e:
@@ -311,7 +307,6 @@ with tab_maestros:
         st.markdown("**Catálogo Actual**")
         st.dataframe(df_productos, use_container_width=True, hide_index=True)
 
-    # Formulario Clientes
     with col_cli:
         st.subheader("Nuevo Cliente")
         with st.form("form_cliente", clear_on_submit=True):
@@ -328,11 +323,12 @@ with tab_maestros:
                     try:
                         nuevo = Cliente(
                             cliente=nombre_cli.strip(),
-                            ciudad=ciudad_cli.strip(),
-                            correo=correo_cli.strip()
+                            ciudad=ciudad_cli.strip() or None,
+                            correo=correo_cli.strip() or None
                         )
                         session.add(nuevo)
                         session.commit()
+                        st.cache_data.clear()
                         st.success(f"Cliente '{nombre_cli}' agregado.")
                         st.rerun()
                     except Exception as e:
@@ -365,7 +361,6 @@ with tab_exportar:
             format_func=lambda x: opciones_ped[x]
         )
 
-        # Vista previa de las dos hojas
         det_prev = df_detalle[df_detalle["id_pedido"] == id_export_sel].merge(
             df_productos[["id_producto", "producto"]], on="id_producto", how="left"
         )
